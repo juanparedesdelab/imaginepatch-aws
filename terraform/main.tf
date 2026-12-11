@@ -23,7 +23,7 @@ provider "aws" {
 
 # ── LIGHTSAIL INSTANCE ─────────────────────────────────────────────────────────
 resource "aws_lightsail_instance" "imaginepatch_production" {
-  name              = "imaginepatch-production"
+  name              = "imaginepatch-production-2"
   availability_zone = "us-east-1a"
   blueprint_id      = "wordpress_ls_1_0"
   bundle_id         = "small_3_0"
@@ -31,7 +31,7 @@ resource "aws_lightsail_instance" "imaginepatch_production" {
 
   add_on {
     type          = "AutoSnapshot"
-    snapshot_time = "00:00"
+    snapshot_time = "09:00"
     status        = "Enabled"
   }
 
