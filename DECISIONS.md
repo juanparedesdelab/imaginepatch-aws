@@ -499,7 +499,9 @@ Tracked as an open item for follow-up.
   internet-facing servers
 - Enforcing MFA via group policy before accounts are actively used is
   cheaper than retrofitting it after onboarding real users
-  
+
+---
+
 ## ADR-013 — Origin IP Lockdown: Lightsail firewall restricted to Cloudflare
 
 **Date:** 2026-09-17 
@@ -540,7 +542,7 @@ Cloudflare range changes require a manual firewall update; symptom of a stale li
 - Lightsail's put-instance-public-ports replaces the entire rule set atomically: always include SSH in the submitted rules or be locked out
   PowerShell mangles inline escaped JSON; pass complex CLI payloads via file:// instead
 
-# ADR-014 draft — copy into DECISIONS.md (matches existing format)
+---
 
 ## ADR-014 — Terraform Remote State and Tested Disaster Recovery
 
@@ -624,6 +626,128 @@ validation). The instance was deleted in the same session.
 - Measure RTO to externally verified service, not to instance state
 - Remote state should be the first S3 use case in any account that
   runs Terraform from a single workstation
+
+---
+
+## ADR-015 — Incident IR-2026-001: rebuild from a clean image instead of cleaning in place
+
+**Date:** 2026-10-14 (decision) · 2026-12-10 (recorded, after close-out)
+**Status:** Accepted
+**Related:** ADR-002 (Lightsail), ADR-010/011 (hardening), ADR-013 (origin lockdown),
+ADR-014 (DR drill), `docs/incidents/IR-2026-001-wordpress-compromise.md`
+
+**Context:**
+On 2026-10-11 a cryptominer was found running as the web-server user on the
+production Lightsail instance. Investigation showed eleven unauthorized
+WordPress administrator accounts created from 2026-07-20 onward — an
+83-day dwell time. The OS, root account, SSH and the AWS account were
+verified untouched; the compromise was confined to WordPress. No customer
+data existed (the store had not launched). The entry vector could not be
+proven: web logs rotated every 14 days and recorded only the CDN's edge
+addresses. The two most likely causes were an origin reachable directly
+from the internet until ADR-013 (2026-09-17) and three high-risk plugins
+left on manual updates since June.
+
+No clean restore point existed. Snapshot retention was seven days; the
+oldest snapshot post-dated the breach by eleven weeks.
+
+**Options considered:**
+- Clean in place: remove the rogue accounts, miner, cron entry and any
+  files changed since July, keep the instance.
+- Restore from the oldest snapshot and clean from there.
+- Rebuild from the vendor image on a new instance; carry nothing over from
+  the compromised disk; move the static IP.
+- Use the incident to bring the Phase 2 EC2/VPC migration forward.
+
+**Decision:** Rebuild on a new Lightsail instance from the current AWS
+WordPress blueprint, hardened before WordPress is first configured, with
+nothing copied from the compromised system. Stay on Lightsail.
+
+**Reasoning:**
+With the entry vector unproven, eleven accounts created by at least two
+automated campaigns, and a 14-day log horizon, a hidden webshell or second
+persistence mechanism could not be ruled out. Cleaning in place would have
+produced a system that was *probably* clean; a rebuild produces one that is
+*known* clean. Every snapshot was post-breach, so restore-and-clean offered
+no advantage over cleaning in place. The EC2 migration was rejected because
+the breach was an application-layer problem: a VPC would have changed
+nothing, and combining a migration with an incident recovery doubles the
+risk of both. Lightsail's flat price and the existing ADR-013 firewall
+model remain adequate for Phase 1.
+
+The static IP was reassigned rather than replaced so that no DNS or
+Cloudflare change was needed and the cutover was a single API call.
+
+**What the rebuild changed (controls added or corrected):**
+- Firewall before WordPress: the Cloudflare-only rule set is applied before
+  the instance ever accepts a connection, closing the pre-ADR-013 window.
+- Origin TLS moved from Let's Encrypt to a Cloudflare Origin CA certificate
+  (15-year). Only Cloudflare can reach the origin, so a publicly trusted
+  certificate adds nothing; the change removes the renewal dependency.
+- Unattended updates for everything — OS, core, plugins, themes — with the
+  web-root ownership model set so the updater can actually write, verified
+  by observing updates apply without intervention. Patches run at a fixed
+  early-morning window; `needrestart` restarts services whose libraries
+  changed; a kernel update triggers a scheduled reboot. (A PHP update on
+  2026-10-23 showed why: the patched module sat on disk for hours while the
+  old one stayed loaded.)
+- MFA (TOTP) enforced for every administrative WordPress role.
+- Day-zero removals of what the image shipped: phpMyAdmin exposed under the
+  web root, MariaDB listening on all interfaces via socket activation, the
+  database password read at runtime from a plaintext file, the default
+  admin account, and default `example.com` notification addresses.
+- Application hardening in Apache configuration rather than `.htaccess`:
+  no PHP execution under uploads, XML-RPC denied, directory listing off.
+- Real client IPs logged behind the CDN (`mod_remoteip`); web log retention
+  raised to 90 days.
+- Pre-launch exposure reduced: anonymous REST API access refused except the
+  storefront's own endpoints; sitemap off; reviews and comments closed;
+  edge rules block PHP under uploads and the comment endpoint.
+- Detection added, aimed at this incident's pattern: a daily integrity job
+  that diffs administrators, active plugins and must-use plugins against a
+  baseline, verifies core and plugin checksums, and looks for PHP in uploads
+  and stale update staging, mailing only on change (canary-tested); CPU and
+  status-check alarms; uptime monitoring with push alerts; CDN security
+  notifications.
+- Snapshot policy: daily auto-snapshots plus manual snapshots at each
+  milestone and monthly, retained beyond any plausible detection window.
+
+**Evidence handling:**
+The compromised instance was kept stopped as evidence until the public
+report was committed, then deleted on 2026-12-10. One manual snapshot of
+its disk is retained for twelve months under a documented custody record,
+tagged do-not-boot; any future examination exports it to a read-only
+volume on a clean host. An IAM explicit-deny guardrail on deleting,
+exporting or booting that snapshot is tracked as a follow-up.
+
+**Trade-offs accepted:**
+- The web root is writable by the web-server user so that automatic
+  updates work. Mitigated by the file-editor lock, no PHP execution in
+  uploads, and the integrity job; accepted because a stale plugin is the
+  more likely entry path than a write-enabled root.
+- Automatic updates can cause outages. One occurred: a MariaDB package
+  upgrade hung its own restart for ten minutes. Mitigated with a stop
+  timeout and auto-restart on the unit, and by moving the window to the
+  quietest hour. Accepted: a ten-minute blip at 3 AM is cheaper than an
+  83-day compromise.
+- The origin certificate is useless outside Cloudflare. Accepted: that is
+  the ADR-013 posture.
+- Lightsail's firewall and static IP remain console/CLI-managed (no
+  Terraform import), as in ADR-013.
+- Entry vector remains "suspected". Accepted; the controls close both
+  suspected paths and the detection layer now bounds any future dwell time
+  to about a day.
+
+**Lessons recorded for future decisions:**
+- Rotation is not revocation. Rotating an OAuth client secret left
+  previously issued refresh tokens valid; integration tokens on a
+  compromised host must be revoked explicitly.
+- Retention must exceed dwell time — for logs and for backups.
+- Availability monitoring is not integrity monitoring.
+- Automatic updates need two companions: a restart mechanism and a
+  known-good snapshot taken before the update window.
+- Document and hash evidence at the moment of collection; the record of
+  what was *not* verified is as important as what was.
 
 *New decisions will be added to this file as the project evolves.*
 *Format: ADR-XXX — short title, date, status, context, options, decision, reasoning.*
