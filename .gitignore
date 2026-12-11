@@ -31,3 +31,9 @@ node_modules/
 # Firewall rule files - contain home IP
 firewall-ports.json
 drill-ports.json
+
+# Playbooks
+imaginepatch-playbook-session9-handoff.md
+
+# Local operations: transcripts, scripts, scan output
+ops/
